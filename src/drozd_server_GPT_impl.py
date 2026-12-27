@@ -29,4 +29,4 @@ def on_prompt_GPT(prompt, temperature, length):
 
 info = DrozdInfo(MODEL_PATH)
 server = DrozdServer(info, on_prompt_GPT)
-server.run("localhost", 5001)
+server.run("0.0.0.0", 5001)

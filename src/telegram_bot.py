@@ -14,6 +14,8 @@ PROXY_HOST = os.environ.get("PROXY_HOST", "")
 PROXY_PORT = int(os.environ.get("PROXY_PORT", "0"))
 PROXY_SECRET = os.environ.get("PROXY_SECRET", "")
 
+MAX_TOKEN_COUNT = 2048
+
 temp = 0.85
 len = 128
 
@@ -51,8 +53,8 @@ async def setl(event):
     global len
     try:
         len = int(event.text.split()[1])
-        if len > 200:
-            len = 200
+        if len > MAX_TOKEN_COUNT:
+            len = MAX_TOKEN_COUNT
         if len < 5:
             len = 5
         await event.reply("Поставлено кол-во слов " + str(len))
@@ -70,7 +72,7 @@ async def model(event):
 async def sendPrompt(event):
     global temp, len
     msg = await event.reply("Думаю...")
-    data = {"prompt": event.text, "temperature": float(temp), "len": int(len)}
+    data = {"prompt": event.text, "temperature": float(temp), "length": int(len)}
 
     #busy_test = requests.get("http://localhost:5001/status").json()
     #if busy_test:

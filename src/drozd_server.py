@@ -1,18 +1,18 @@
 from flask import Flask, request, jsonify
-import json
+import tomllib
 import threading
 
 class DrozdInfo:
 	def __load_config(self, path) -> dict:
-		input_dict = {}
+		config = {}
 
-		with open(path, encoding="utf-8") as input_file:
-			input_dict = json.load(input_file)
+		with open(path, "rb") as input_file:
+			config = tomllib.load(input_file)
 
-		return input_dict
+		return config
 
 	def __init__(self, model_path: str):
-		info_dict = self.__load_config(f"{model_path}/drozd.json")
+		info_dict = self.__load_config(f"{model_path}/drozd.toml")
 		self.model_name = info_dict["model_name"]
 		self.model_description = info_dict["model_description"]
 
@@ -45,7 +45,7 @@ class DrozdServer:
 			try:
 				prompt = request.args.get("prompt")
 				temperature = float(request.args.get("temperature"))
-				length = int(request.args.get("len"))
+				length = int(request.args.get("length"))
 				return jsonify({
 					'error': None,
 					"message": on_prompt(prompt, temperature, length)
