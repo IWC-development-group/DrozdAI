@@ -1,7 +1,14 @@
 import requests
 import os
+import sys
 import time
 import asyncio
+
+# On Windows + Python 3.11.5 ProactorEventLoop can segfault (0xc0000005) during GC
+# of transports (proactor_events __del__ -> __repr__). SelectorEventLoop avoids it.
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
 from telethon import TelegramClient, events, connection, Button
 from collections import defaultdict
 from dotenv import load_dotenv
@@ -162,12 +169,16 @@ def build_model_menu(servers, current_url):
     return text, buttons
 
 
+client_kwargs = {}
+if PROXY_HOST:
+    client_kwargs["connection"] = connection.ConnectionTcpMTProxyRandomizedIntermediate
+    client_kwargs["proxy"] = (PROXY_HOST, PROXY_PORT, PROXY_SECRET)
+
 client = TelegramClient(
     'bot_session',
     API_ID,
     API_HASH,
-    connection=connection.ConnectionTcpMTProxyRandomizedIntermediate,
-    proxy=(PROXY_HOST, PROXY_PORT, PROXY_SECRET),
+    **client_kwargs,
 )
 
 
@@ -331,4 +342,18 @@ async def sendPrompt(event):
     finally:
         _server_queue_counts[server_url] = max(0, _server_queue_counts[server_url] - 1)
 
-client.start(bot_token=TOKEN)
+
+async def main():
+    await client.start(bot_token=TOKEN)
+    print("Бот запущен и готов к работе.", flush=True)
+    try:
+        await client.run_until_disconnected()
+    finally:
+        await client.disconnect()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
