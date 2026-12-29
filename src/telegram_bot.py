@@ -2,6 +2,7 @@ import requests
 import os
 import sys
 import time
+import hashlib
 import asyncio
 
 # On Windows + Python 3.11.5 ProactorEventLoop can segfault (0xc0000005) during GC
@@ -26,7 +27,10 @@ PROXY_SECRET = os.environ.get("PROXY_SECRET", "")
 MAX_TOKEN_COUNT = 2048
 DEFAULT_TEMP = 0.85
 DEFAULT_LEN = 128
-SERVER_CACHE_TTL = 30
+SERVER_CACHE_TTL = 60
+SERVER_CACHE_NEGATIVE_TTL = 10
+SERVER_CONNECT_TIMEOUT = 1.5
+SERVER_READ_TIMEOUT = 3
 DEFAULT_RETRY_AFTER = 3
 
 # Per-chat settings: {chat_id: {"temp": float, "length": int, "server_url": str|None, "model_name": str|None}}
@@ -56,14 +60,29 @@ def get_settings(chat_id):
     return chat_settings[chat_id]
 
 
+def normalize_server_url(url):
+    """Normalize a server base URL; replace localhost with 127.0.0.1.
+
+    On Windows 'localhost' resolves to IPv6 ::1 first, while Flask listens on IPv4
+    only, causing a ~2 second timeout before falling back to 127.0.0.1.
+    """
+    url = url.strip().rstrip("/")
+    low = url.lower()
+    for scheme in ("http://", "https://"):
+        prefix = scheme + "localhost"
+        if low.startswith(prefix) and (len(url) == len(prefix) or url[len(prefix)] in (":", "/")):
+            return scheme + "127.0.0.1" + url[len(prefix):]
+    return url
+
+
 def load_server_urls():
     # MODEL_SERVERS is a comma-separated list of server base URLs, e.g.:
-    # MODEL_SERVERS=http://localhost:5001,http://192.168.1.10:5001
+    # MODEL_SERVERS=http://127.0.0.1:5001,http://192.168.1.10:5001
     raw = os.environ.get("MODEL_SERVERS", "")
-    urls = [u.strip().rstrip("/") for u in raw.split(",") if u.strip()]
+    urls = [normalize_server_url(u) for u in raw.split(",") if u.strip()]
     if not urls:
         # Backward compatibility: single local server
-        urls = ["http://localhost:5001"]
+        urls = ["http://127.0.0.1:5001"]
     # Preserve order but remove duplicates
     seen = set()
     result = []
@@ -74,28 +93,42 @@ def load_server_urls():
     return result
 
 
+def _probe_server(url):
+    try:
+        r = requests.get(
+            f"{url}/about",
+            timeout=(SERVER_CONNECT_TIMEOUT, SERVER_READ_TIMEOUT),
+        )
+        r.raise_for_status()
+        data = r.json()
+        name = str(data.get("model_name") or "Без названия").strip()
+        description = str(data.get("model_description") or "").strip()
+        return {"url": url, "name": name, "description": description}
+    except Exception:
+        # Unreachable or invalid server - skip it from the user-facing list
+        return None
+
+
 def fetch_servers(force=False):
     """Query configured servers and return available models.
 
     Returns a list of dicts: {"url": ..., "name": ..., "description": ...}
-    Only servers that respond to /about are included.
+    Only servers that respond to /about are included. Servers are probed in parallel.
     """
     now = time.time()
-    if not force and _server_cache["items"] and (now - _server_cache["ts"] < SERVER_CACHE_TTL):
-        return _server_cache["items"]
+    cached = _server_cache["items"]
+    ttl = SERVER_CACHE_TTL if cached else SERVER_CACHE_NEGATIVE_TTL
+    if not force and _server_cache["ts"] and (now - _server_cache["ts"] < ttl):
+        return cached
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    urls = load_server_urls()
     items = []
-    for url in load_server_urls():
-        try:
-            r = requests.get(f"{url}/about", timeout=3)
-            r.raise_for_status()
-            data = r.json()
-            name = str(data.get("model_name") or "Без названия").strip()
-            description = str(data.get("model_description") or "").strip()
-            items.append({"url": url, "name": name, "description": description})
-        except Exception:
-            # Unreachable or invalid server - skip it from the user-facing list
-            continue
+    with ThreadPoolExecutor(max_workers=max(1, len(urls))) as pool:
+        for result in pool.map(_probe_server, urls):
+            if result is not None:
+                items.append(result)
 
     _server_cache["items"] = items
     _server_cache["ts"] = now
@@ -107,31 +140,31 @@ async def fetch_servers_async(force=False):
 
 
 def resolve_server(chat_id):
-    """Return (server_url, model_name) for the chat, picking a default if needed."""
+    """Return (server_url, model_name) for the chat from cached data (no network I/O)."""
     settings = get_settings(chat_id)
-    servers = fetch_servers()
+    servers = _server_cache["items"]
 
-    # If chat already has a selection and it is still available, keep it.
+    # If chat already has a selection and it is still known to be available, keep it.
     if settings["server_url"]:
         for srv in servers:
             if srv["url"] == settings["server_url"]:
                 settings["model_name"] = srv["name"]
                 return srv["url"], srv["name"]
-        # Selected server is no longer available; fall through to default.
+        # If cache is populated and selected server dropped from it, fall through to default.
+        if servers:
+            settings["server_url"] = None
+            settings["model_name"] = None
 
     if servers:
         settings["server_url"] = servers[0]["url"]
         settings["model_name"] = servers[0]["name"]
         return servers[0]["url"], servers[0]["name"]
 
-    # No available servers; keep previous selection if any, else fallback.
+    # Cache is empty (servers still being probed or unreachable); fall back without blocking.
+    urls = load_server_urls()
     if settings["server_url"]:
-        return settings["server_url"], settings["model_name"] or "Неизвестная модель"
-    return "http://localhost:5001", "Неизвестная модель"
-
-
-async def resolve_server_async(chat_id):
-    return await asyncio.to_thread(resolve_server, chat_id)
+        return settings["server_url"], settings["model_name"] or "Модель по умолчанию"
+    return urls[0], settings["model_name"] or "Модель по умолчанию"
 
 
 def format_model_label(name, index, total_counts):
@@ -152,7 +185,8 @@ def build_model_menu(servers, current_url):
         if srv["url"] == current_url:
             label = f"✅ {label}"
         # Store index; handlers refresh/validate against the cached list.
-        buttons.append([Button.inline(label, data=f"setmodel:{i}".encode("utf-8"))])
+        data = f"setmodel:{i}:{_server_digest(srv['url'])}".encode("utf-8")
+        buttons.append([Button.inline(label, data=data)])
 
     current_name = "Неизвестная модель"
     description = ""
@@ -186,7 +220,7 @@ client = TelegramClient(
 @client.on(events.NewMessage(pattern=r'^/params(?:@\w+)?(?:\s|$)'))
 async def printparams(event):
     settings = get_settings(event.chat_id)
-    _, model_name = await resolve_server_async(event.chat_id)
+    _, model_name = resolve_server(event.chat_id)
     await event.reply(
         f"Текущие настройки чата:\n"
         f"Модель: {model_name}\n"
@@ -237,29 +271,41 @@ async def model_cmd(event):
         )
         return
 
-    current_url, _ = await resolve_server_async(event.chat_id)
+    current_url, _ = resolve_server(event.chat_id)
     text, buttons = build_model_menu(servers, current_url)
     await event.reply(text, buttons=buttons)
+
+
+def _server_digest(url):
+    return hashlib.sha1(url.encode("utf-8")).hexdigest()[:8]
 
 
 @client.on(events.CallbackQuery(pattern=b"setmodel:"))
 async def setmodel_callback(event):
     settings = get_settings(event.chat_id)
     try:
-        index = int(event.data.decode("utf-8").split(":", 1)[1])
+        parts = event.data.decode("utf-8").split(":")
+        index = int(parts[1])
+        digest = parts[2] if len(parts) > 2 else None
     except Exception:
         await event.answer("Некорректный выбор.", alert=True)
         return
 
-    servers = await fetch_servers_async()
-    if index < 0 or index >= len(servers):
-        # Cache may have changed; try refreshing once.
-        servers = await fetch_servers_async(force=True)
-        if index < 0 or index >= len(servers):
-            await event.answer("Модель недоступна. Откройте /model ещё раз.", alert=True)
-            return
+    servers = _server_cache["items"] or await fetch_servers_async()
+    selected = None
+    if digest:
+        # Prefer matching by URL digest so stale menu indexes never pick the wrong server.
+        for srv in servers:
+            if _server_digest(srv["url"]) == digest:
+                selected = srv
+                break
 
-    selected = servers[index]
+    if selected is None and 0 <= index < len(servers) and not digest:
+        selected = servers[index]
+
+    if selected is None:
+        await event.answer("Модель недоступна. Откройте /model ещё раз.", alert=True)
+        return
     settings["server_url"] = selected["url"]
     settings["model_name"] = selected["name"]
 
@@ -276,7 +322,7 @@ async def setmodel_callback(event):
 @client.on(events.NewMessage(incoming=True, func=lambda e: e.text and not e.text.startswith('/')))
 async def sendPrompt(event):
     settings = get_settings(event.chat_id)
-    server_url, _model_name = await resolve_server_async(event.chat_id)
+    server_url, _model_name = resolve_server(event.chat_id)
     prompt_text = event.text
 
     req_temp = float(settings["temp"])
@@ -343,12 +389,28 @@ async def sendPrompt(event):
         _server_queue_counts[server_url] = max(0, _server_queue_counts[server_url] - 1)
 
 
+async def _server_cache_refresher():
+    while True:
+        try:
+            await fetch_servers_async(force=True)
+        except Exception:
+            pass
+        await asyncio.sleep(SERVER_CACHE_TTL)
+
+
 async def main():
     await client.start(bot_token=TOKEN)
+    # Warm up model cache in the background so commands never wait on HTTP probes.
+    refresher_task = asyncio.create_task(_server_cache_refresher())
+    try:
+        await fetch_servers_async(force=True)
+    except Exception:
+        pass
     print("Бот запущен и готов к работе.", flush=True)
     try:
         await client.run_until_disconnected()
     finally:
+        refresher_task.cancel()
         await client.disconnect()
 
 
